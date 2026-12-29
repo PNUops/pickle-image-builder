@@ -49,6 +49,8 @@ CPU_TYPE=x86-64-v3
 # netcat-openbsd, bind-utils for dnsutils. The locale pack is a package here
 # rather than something locale-gen produces, and the build fails if ko_KR is
 # missing afterwards, so it has to be named.
+# iptables-nft is NOT here either; GUEST_COMMAND installs it, for a reason given
+# there.
 GUEST_PACKAGES="qemu-guest-agent,git,vim-enhanced,nano,tmux,less,jq,rsync,unzip,zip,curl,wget,bash-completion,file,tree,psmisc,lsof,iproute,traceroute,nmap-ncat,logrotate,ca-certificates,bind-utils,glibc-langpack-ko"
 
 # Four things this family does that a template has to undo, none of them
@@ -110,12 +112,28 @@ GUEST_PACKAGES="qemu-guest-agent,git,vim-enhanced,nano,tmux,less,jq,rsync,unzip,
 # rule and then parsed, because the one edit here that can break a guest
 # outright is an edit to /etc/sudoers.
 #
+# Separately, and first in the command: what Docker needs to start. Rebuilding
+# from the current upstream image does not cover it; dockerd still stops there.
+# Rocky 10 moved xt_addrtype, nft_compat and br_netfilter to
+# kernel-modules-extra, which the cloud image does not carry. Rocky 9 keeps them
+# in kernel-modules-core and starts Docker as it is. iptables-nft comes along
+# because docker-ce only recommends it, and dnf skips a recommended package that
+# needs a newer iptables-libs than an aged template carries.
+#
+# The modules are pinned to the kernel already in the image, and weak
+# dependencies are off, so that no second kernel arrives: iptables-nft alone
+# pulls the newest one in through what it recommends. A kernel installed here
+# takes its boot options from /proc/cmdline, which inside the build is the
+# appliance's own command line and not the guest's. Users cannot add the modules
+# later either, because the repository drops old kernels. If it has already
+# dropped this one, the build stops; use a newer upstream image.
+#
 # Every step re-reads what it wrote and fails the build if it is not there, so
 # a future image that renames the setting, drops the boolean, ships different
 # default groups or stops writing that sudoers line stops here rather than
 # producing a template whose VMs cannot be provisioned, or can be but hand out
 # a sudo that never asks.
-GUEST_COMMAND="grep -q '^FILTER_RPC_ARGS=.*--allow-rpcs=' /etc/sysconfig/qemu-ga || { echo 'the guest agent no longer takes an allow list; re-derive this step' >&2; exit 1; }; sed -i '/^FILTER_RPC_ARGS=/ s/--allow-rpcs=/--allow-rpcs=guest-file-open,guest-file-close,guest-file-read,/' /etc/sysconfig/qemu-ga; grep -q '^FILTER_RPC_ARGS=.*--allow-rpcs=guest-file-open,guest-file-close,guest-file-read,' /etc/sysconfig/qemu-ga || { echo 'the guest agent allow list was not extended' >&2; exit 1; }; setsebool -P virt_qemu_ga_read_nonsecurity_files on; semanage boolean -l -C | grep -q 'virt_qemu_ga_read_nonsecurity_files (on' || { echo 'the guest agent SELinux boolean did not reach the policy store' >&2; exit 1; }; grep -q '^ *groups: .adm, systemd-journal.' /etc/cloud/cloud.cfg || { echo 'the cloud-init default user groups are not the list this step expects' >&2; exit 1; }; sed -i '/^ *groups: .adm, systemd-journal./s/]/, wheel]/' /etc/cloud/cloud.cfg; grep -q '^ *groups: .adm, systemd-journal, wheel.' /etc/cloud/cloud.cfg || { echo 'the cloud-init default user was not added to the sudo group' >&2; exit 1; }; grep -q '^rocky[[:space:]].*NOPASSWD' /etc/sudoers || { echo 'the image no longer grants the default user a passwordless sudo in /etc/sudoers; re-derive this step' >&2; exit 1; }; sed -i '/^rocky[[:space:]].*NOPASSWD/d' /etc/sudoers; grep -q '^[^#]*NOPASSWD' /etc/sudoers && { echo 'a passwordless sudo rule survives in /etc/sudoers' >&2; exit 1; }; visudo -cf /etc/sudoers"
+GUEST_COMMAND="kver=\$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}' kernel-core); dnf install -y --setopt=install_weak_deps=False iptables-nft kernel-modules-extra-\$kver || { echo 'no kernel-modules-extra for the kernel in this image' >&2; exit 1; }; ls /lib/modules/\$kver/kernel/net/netfilter/xt_addrtype.ko* >/dev/null || { echo 'the netfilter modules Docker needs are missing' >&2; exit 1; }; test \$(rpm -q kernel-core | wc -l) = 1 || { echo 'the build added a second kernel' >&2; exit 1; }; grep -q '^FILTER_RPC_ARGS=.*--allow-rpcs=' /etc/sysconfig/qemu-ga || { echo 'the guest agent no longer takes an allow list; re-derive this step' >&2; exit 1; }; sed -i '/^FILTER_RPC_ARGS=/ s/--allow-rpcs=/--allow-rpcs=guest-file-open,guest-file-close,guest-file-read,/' /etc/sysconfig/qemu-ga; grep -q '^FILTER_RPC_ARGS=.*--allow-rpcs=guest-file-open,guest-file-close,guest-file-read,' /etc/sysconfig/qemu-ga || { echo 'the guest agent allow list was not extended' >&2; exit 1; }; setsebool -P virt_qemu_ga_read_nonsecurity_files on; semanage boolean -l -C | grep -q 'virt_qemu_ga_read_nonsecurity_files (on' || { echo 'the guest agent SELinux boolean did not reach the policy store' >&2; exit 1; }; grep -q '^ *groups: .adm, systemd-journal.' /etc/cloud/cloud.cfg || { echo 'the cloud-init default user groups are not the list this step expects' >&2; exit 1; }; sed -i '/^ *groups: .adm, systemd-journal./s/]/, wheel]/' /etc/cloud/cloud.cfg; grep -q '^ *groups: .adm, systemd-journal, wheel.' /etc/cloud/cloud.cfg || { echo 'the cloud-init default user was not added to the sudo group' >&2; exit 1; }; grep -q '^rocky[[:space:]].*NOPASSWD' /etc/sudoers || { echo 'the image no longer grants the default user a passwordless sudo in /etc/sudoers; re-derive this step' >&2; exit 1; }; sed -i '/^rocky[[:space:]].*NOPASSWD/d' /etc/sudoers; grep -q '^[^#]*NOPASSWD' /etc/sudoers && { echo 'a passwordless sudo rule survives in /etc/sudoers' >&2; exit 1; }; visudo -cf /etc/sudoers"
 
 # No SSHD_DROPIN_REMOVE. cloud-init writes PasswordAuthentication no into
 # /etc/ssh/sshd_config.d/50-cloud-init.conf on this image, but sshd keeps the
